@@ -1,9 +1,9 @@
-import { kindForName, pathOf, type FileEntry } from '../files.ts';
+import { kindForName, limits, pathOf, validateName, type FileEntry } from '../files.ts';
 import { broadcast, canEdit, fileRoles, requireEditFiles, requireEditFolder, requireProject, requireUser, type Need } from './access.ts';
 import type { User } from './auth.ts';
 import { getServer } from './collab.ts';
 import { compileProject, compileRoot } from './compile.ts';
-import { createEntry, deleteEntry, ensureFolder, fail, FileError, findFolder, getMainFileId, listFiles, renameOrMove, setMainFile, setText } from './files.ts';
+import { createEntry, deleteEntry, ensureFolder, fail, FileError, findFolder, getMainFileId, listFiles, renameOrMove, setMainFile, setText, uploadFile } from './files.ts';
 import { closeVersion, currentText } from './history.ts';
 import { getLink, patchLink } from './github/links.ts';
 import { createProject, kickOverridden, listProjects } from './projects.ts';
@@ -98,6 +98,19 @@ function folderAt(pid: string, userId: string, parts: string[]): string | null {
 const pretty = (v: unknown) => JSON.stringify(v, null, 2);
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/** Strict RFC 4648 base64 decoder (line breaks allowed, invalid chars/padding refused; enforces uploadMaxFileMb). */
+function decodeBase64(raw: string): Uint8Array {
+	const clean = raw.replace(/[\r\n]+/g, '');
+	if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) fail(400, 'content_base64 must be valid base64.');
+	if (!clean.length) return new Uint8Array(0);
+	const tail = clean.slice(-4);
+	if (tail.includes('=') && Buffer.from(tail, 'base64').toString('base64') !== tail) fail(400, 'content_base64 must be valid base64.');
+	const pad = tail.endsWith('==') ? 2 : tail.endsWith('=') ? 1 : 0;
+	const size = (clean.length / 4) * 3 - pad;
+	if (size > limits.uploadMaxFileMb * 1024 * 1024) fail(413, `A file can be at most ${limits.uploadMaxFileMb} MB.`);
+	return Buffer.from(clean, 'base64');
+}
+
 // --- tools ---------------------------------------------------------------------------------------------------------
 
 type Tool = {
@@ -182,7 +195,7 @@ const TOOLS: Tool[] = [
 			const path = str(args, 'path');
 			const content = str(args, 'content');
 			const parts = segments(path);
-			if (kindForName(parts.at(-1)!) !== 'text') fail(400, 'write_file only writes text files (.tex, .bib, .sty, .md, …).');
+			if (kindForName(parts.at(-1)!) !== 'text') fail(400, 'write_file only writes text files (.tex, .bib, .sty, .md, …). Use upload_file for binary files.');
 			const ctx = { userId: user.id, projectId: pid };
 			const existing = lookup(listFiles(pid), parts);
 			if (existing) {
@@ -236,6 +249,40 @@ const TOOLS: Tool[] = [
 			if (!found) fail(400, `old_string was not found in ${path}.`);
 			if (found > 1 && !all) fail(400, `old_string matches ${found} times in ${path}. Add context to make it unique or set replace_all.`);
 			return `Replaced ${plural(found, 'occurrence')} in ${path}.`;
+		}
+	},
+	{
+		name: 'upload_file',
+		description:
+			'Upload a binary file (e.g. an image like .png/.jpg or a .pdf) from base64 bytes, creating missing folders. ' +
+			'Refuses to overwrite an existing file unless replace is true. Prefer write_file or edit_file for text files.',
+		properties: {
+			...P,
+			path: { ...PATH, description: 'Slash path from the project root, e.g. figures/plot.png.' },
+			content_base64: { type: 'string', description: 'Base64-encoded file contents.' },
+			replace: { type: 'boolean', default: false, description: 'Overwrite an existing file at path instead of failing.' }
+		},
+		required: ['project', 'path', 'content_base64'],
+		annotations: WRITE(true, false),
+		run: async (locals, args) => {
+			const { pid, user } = project(locals, args);
+			const path = str(args, 'path');
+			const replace = bool(args, 'replace');
+			const parts = segments(path);
+			const bad = parts.map((p) => validateName(p, [])).find(Boolean);
+			if (bad) fail(400, bad);
+			const bytes = decodeBase64(str(args, 'content_base64'));
+			const parentId = folderAt(pid, user.id, parts.slice(0, -1));
+			requireEditFolder(pid, user.id, parentId);
+			const name = parts.at(-1)!;
+			const existing = listFiles(pid).find((f) => f.parentId === parentId && f.name.toLowerCase() === name.toLowerCase());
+			if (existing && replace) {
+				if (existing.kind === 'folder') fail(400, `${path} is a folder.`);
+				requireEditFiles(pid, user.id, [existing.id]);
+			}
+			const { replaced } = await uploadFile(pid, parentId, name, bytes, replace, user.id);
+			broadcast(pid, { type: 'tree' });
+			return `${replaced ? 'Replaced' : 'Uploaded'} ${parts.join('/')} (${plural(bytes.length, 'byte')}).`;
 		}
 	},
 	{

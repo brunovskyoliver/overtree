@@ -1,6 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { createEntry, getMainFileId, getText, listFiles, setText, uploadFile } from '../../src/lib/server/files.ts';
+import { createEntry, getFile, getMainFileId, getText, listFiles, readBlob, setText, uploadFile } from '../../src/lib/server/files.ts';
 import { closeVersion, listVersions } from '../../src/lib/server/history.ts';
 import { listProjects } from '../../src/lib/server/projects.ts';
 import { githubLinks, memberships, overrides, users, type MemberRole } from '../../src/lib/server/schema.ts';
@@ -80,10 +80,12 @@ describe('protocol', () => {
 		const { tools } = (await rpc(OWNER, 'tools/list')).result;
 		expect(tools.map((t: { name: string }) => t.name)).toEqual([
 			'list_projects', 'create_project', 'list_files', 'read_file', 'write_file', 'edit_file',
-			'delete_file', 'move_file', 'set_main_file', 'search', 'github_ignore', 'compile'
+			'upload_file', 'delete_file', 'move_file', 'set_main_file', 'search', 'github_ignore', 'compile'
 		]);
 		const edit = tools.find((t: { name: string }) => t.name === 'edit_file');
 		expect(edit.inputSchema).toMatchObject({ type: 'object', required: ['project', 'path', 'old_string', 'new_string'] });
+		const upload = tools.find((t: { name: string }) => t.name === 'upload_file');
+		expect(upload.inputSchema).toMatchObject({ type: 'object', required: ['project', 'path', 'content_base64'] });
 		expect(tools.find((t: { name: string }) => t.name === 'read_file').annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true });
 	});
 });
@@ -132,8 +134,74 @@ describe('tools', () => {
 		expect(await getText(a.id)).toBe('A\n');
 		expect((await tool(B, 'write_file', { project: pid, path: 'parts/one/a.tex', content: 'B\n' })).text).toMatch(/^Replaced/);
 		expect(await getText(a.id)).toBe('B\n');
-		expect((await tool(B, 'write_file', { project: pid, path: 'x.png', content: '' })).isError).toBe(true);
+		expect(await tool(B, 'write_file', { project: pid, path: 'x.png', content: '' })).toMatchObject({ isError: true, text: expect.stringMatching(/upload_file/) });
 		expect((await tool(B, 'write_file', { project: pid, path: 'chapters', content: '' })).isError).toBe(true);
+	});
+
+	it('upload_file uploads binary files to root and nested folders, handles clash and replace', async () => {
+		const { pid } = await setup();
+		const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
+		const b64 = Buffer.from(png).toString('base64');
+
+		const atRoot = await tool(B, 'upload_file', { project: pid, path: 'logo.png', content_base64: b64 });
+		expect(atRoot).toEqual({ isError: false, text: 'Uploaded logo.png (10 bytes).' });
+
+		// line-wrapped base64 in a nested folder that does not exist yet
+		const wrapped = `${b64.slice(0, 8)}\n${b64.slice(8)}\r\n`;
+		const nested = await tool(B, 'upload_file', { project: pid, path: 'figures/plots/chart.png', content_base64: wrapped });
+		expect(nested).toEqual({ isError: false, text: 'Uploaded figures/plots/chart.png (10 bytes).' });
+
+		const { files } = JSON.parse((await tool(B, 'list_files', { project: pid })).text);
+		expect(files).toContainEqual({ path: 'logo.png', kind: 'binary', size: 10, can_edit: true });
+		expect(files).toContainEqual({ path: 'figures', kind: 'folder', can_edit: true });
+		expect(files).toContainEqual({ path: 'figures/plots', kind: 'folder', can_edit: true });
+		expect(files).toContainEqual({ path: 'figures/plots/chart.png', kind: 'binary', size: 10, can_edit: true });
+
+		const logo = listFiles(pid).find((f) => f.name === 'logo.png')!;
+		const chart = listFiles(pid).find((f) => f.name === 'chart.png')!;
+		expect(Uint8Array.from(readBlob(getFile(pid, logo.id)!.hash!))).toEqual(png);
+		expect(Uint8Array.from(readBlob(getFile(pid, chart.id)!.hash!))).toEqual(png);
+
+		// clash refused by default and with replace: false
+		const png2 = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x01, 0x02]);
+		const b64v2 = Buffer.from(png2).toString('base64');
+		expect(await tool(B, 'upload_file', { project: pid, path: 'logo.png', content_base64: b64v2 })).toMatchObject({ isError: true, text: expect.stringMatching(/already exists/) });
+		expect(await tool(B, 'upload_file', { project: pid, path: 'logo.png', content_base64: b64v2, replace: false })).toMatchObject({ isError: true, text: expect.stringMatching(/already exists/) });
+		expect(Uint8Array.from(readBlob(getFile(pid, logo.id)!.hash!))).toEqual(png);
+
+		// replace: true keeps id and updates bytes and size
+		const replaced = await tool(B, 'upload_file', { project: pid, path: 'logo.png', content_base64: b64v2, replace: true });
+		expect(replaced).toEqual({ isError: false, text: 'Replaced logo.png (6 bytes).' });
+		const updatedLogo = getFile(pid, logo.id)!;
+		expect(updatedLogo.size).toBe(6);
+		expect(Uint8Array.from(readBlob(updatedLogo.hash!))).toEqual(png2);
+
+		// refusing to replace a folder
+		expect(await tool(B, 'upload_file', { project: pid, path: 'chapters', content_base64: b64v2, replace: true })).toEqual({ isError: true, text: 'chapters is a folder.' });
+	});
+
+	it('upload_file validates base64, path and upload size without leaving empty folders', async () => {
+		const { pid } = await setup();
+		for (const bad of ['not-base64!', 'abc', 'not base64 ok!', 'some text here', 'a=bc', '====', 'AB==', 'AA==\nBB==']) {
+			const res = await tool(B, 'upload_file', { project: pid, path: 'ghost/img.png', content_base64: bad });
+			expect(res).toEqual({ isError: true, text: 'content_base64 must be valid base64.' });
+		}
+		expect((await tool(B, 'upload_file', { project: pid, path: '../escape.png', content_base64: 'AA==' })).isError).toBe(true);
+		expect(listFiles(pid).some((f) => f.name === 'ghost')).toBe(false);
+
+		const saved = process.env.UPLOAD_MAX_FILE_MB;
+		process.env.UPLOAD_MAX_FILE_MB = '0.00001'; // ~10 bytes
+		try {
+			const big = Buffer.alloc(32, 0x42).toString('base64');
+			expect(await tool(B, 'upload_file', { project: pid, path: 'oversize/big.bin', content_base64: big })).toMatchObject({
+				isError: true,
+				text: expect.stringMatching(/at most/)
+			});
+		} finally {
+			if (saved === undefined) delete process.env.UPLOAD_MAX_FILE_MB;
+			else process.env.UPLOAD_MAX_FILE_MB = saved;
+		}
+		expect(listFiles(pid).some((f) => f.name === 'oversize')).toBe(false);
 	});
 
 	it('edit_file replaces exactly, live to an open editor, credited in history', async () => {
@@ -218,6 +286,8 @@ describe('permissions', () => {
 		const refused = [
 			['write_file', { path: 'new.tex', content: 'x' }],
 			['write_file', { path: 'main.tex', content: 'x' }],
+			['upload_file', { path: 'fig.png', content_base64: 'AA==' }],
+			['upload_file', { path: 'figs/fig.png', content_base64: 'AA==' }],
 			['edit_file', { path: 'main.tex', old_string: 'Hello', new_string: 'Hi' }],
 			['delete_file', { path: 'main.tex' }],
 			['move_file', { path: 'main.tex', new_path: 'm.tex' }],
@@ -236,6 +306,20 @@ describe('permissions', () => {
 		expect(r).toEqual({ isError: true, text: 'You don’t have edit access to this file.' });
 		expect((await tool(B, 'write_file', { project: pid, path: 'chapters/intro.tex', content: 'x' })).isError).toBe(true);
 		expect((await tool(B, 'edit_file', { project: pid, path: 'main.tex', old_string: 'Hello', new_string: 'Hi' })).isError).toBe(false);
+
+		// binary file with reader override cannot be replaced via upload_file (even with different case)
+		const orig = Uint8Array.from([1, 2, 3, 4]);
+		const { entry: img } = await uploadFile(pid, null, 'locked.png', orig, false, user().id);
+		server.db.insert(overrides).values({ projectId: pid, userId: user(B).id, fileId: img.id, role: 'reader' }).run();
+		expect(await tool(B, 'upload_file', { project: pid, path: 'locked.png', content_base64: 'AAAA', replace: true })).toEqual({
+			isError: true,
+			text: 'You don’t have edit access to this file.'
+		});
+		expect(await tool(B, 'upload_file', { project: pid, path: 'LOCKED.PNG', content_base64: 'AAAA', replace: true })).toEqual({
+			isError: true,
+			text: 'You don’t have edit access to this file.'
+		});
+		expect(Uint8Array.from(readBlob(getFile(pid, img.id)!.hash!))).toEqual(orig);
 	});
 
 	it('a non-member and a project-scoped token get "Project not found."', async () => {
@@ -244,6 +328,8 @@ describe('permissions', () => {
 		expect(await tool('c@test.local', 'list_files', { project: pid })).toEqual({ isError: true, text: 'Project not found.' });
 		expect(await tool(B, 'list_files', { project: pid }, other)).toEqual({ isError: true, text: 'Project not found.' });
 		expect((await tool(B, 'list_files', { project: other }, other)).isError).toBe(false);
+		expect(await tool(B, 'upload_file', { project: pid, path: 'fig.png', content_base64: 'AA==' }, other)).toEqual({ isError: true, text: 'Project not found.' });
+		expect(await tool(B, 'upload_file', { project: other, path: 'fig.png', content_base64: 'AA==' }, other)).toEqual({ isError: false, text: 'Uploaded fig.png (1 byte).' });
 		expect(JSON.parse((await tool(B, 'list_projects', {}, other)).text).map((p: { id: string }) => p.id)).toEqual([other]);
 		expect(await tool(B, 'create_project', { title: 'x' }, other)).toMatchObject({ isError: true, text: expect.stringMatching(/limited to one project/) });
 	});
